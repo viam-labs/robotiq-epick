@@ -4,9 +4,8 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sync"
 	"sync/atomic"
-
-	"go.viam.com/rdk/operation"
 )
 
 func checkPercentOpen(percentOpen float64) error {
@@ -41,36 +40,77 @@ func percentOpenFromPOS(grabPOS, pos int) float64 {
 	return math.Min(1, math.Max(0, p))
 }
 
-// opTracker gives operations latest-wins ordering and a gap-free moving flag on top of a
-// SingleOperationManager, which neither orders competing waiters nor reports one while it
-// is between the cancelled operation and the next.
+// opTracker runs one operation at a time, latest wins: a new operation cancels the current one and
+// waits for it to exit, and an operation that a newer one has overtaken never starts. Unlike
+// operation.SingleOperationManager, an older caller can never cancel a newer one.
 type opTracker struct {
 	inflight atomic.Int32
 	seq      atomic.Uint64
+	mu       sync.Mutex
+	cur      *trackedOp
 }
 
-func (t *opTracker) start(ctx context.Context, mgr *operation.SingleOperationManager) (context.Context, func(), error) {
+type trackedOp struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+func (t *opTracker) start(ctx context.Context) (context.Context, func(), error) {
 	t.inflight.Add(1)
-	mine := t.seq.Add(1)
-	ctx, done := mgr.New(ctx)
-	finish := func() {
-		done()
+	seq := t.seq.Add(1)
+	t.mu.Lock()
+	if t.seq.Load() != seq {
+		t.mu.Unlock()
 		t.inflight.Add(-1)
-	}
-	if t.seq.Load() != mine {
-		finish()
 		return nil, nil, context.Canceled
 	}
-	if err := ctx.Err(); err != nil {
-		finish()
-		return nil, nil, err
+	prev := t.cur
+	ctx, cancel := context.WithCancel(ctx)
+	op := &trackedOp{cancel: cancel, done: make(chan struct{})}
+	t.cur = op
+	t.mu.Unlock()
+
+	finish := func() {
+		cancel()
+		t.mu.Lock()
+		if t.cur == op {
+			t.cur = nil
+		}
+		t.mu.Unlock()
+		close(op.done)
+		t.inflight.Add(-1)
+	}
+	if prev != nil {
+		prev.cancel()
+		select {
+		case <-prev.done:
+		case <-ctx.Done():
+			// prev may not have written its target yet, so hold the slot until it exits.
+			go func() {
+				<-prev.done
+				finish()
+			}()
+			return nil, nil, ctx.Err()
+		}
 	}
 	return ctx, finish, nil
 }
 
-func (t *opTracker) cancel(ctx context.Context, mgr *operation.SingleOperationManager) {
+// cancel stops the current operation, if any, keeps any older pending one from starting, and
+// waits for it to exit or for ctx to end.
+func (t *opTracker) cancel(ctx context.Context) {
 	t.seq.Add(1)
-	mgr.CancelRunning(ctx)
+	t.mu.Lock()
+	op := t.cur
+	t.mu.Unlock()
+	if op == nil {
+		return
+	}
+	op.cancel()
+	select {
+	case <-op.done:
+	case <-ctx.Done():
+	}
 }
 
 func (t *opTracker) moving() bool {

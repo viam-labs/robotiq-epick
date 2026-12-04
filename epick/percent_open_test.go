@@ -16,7 +16,6 @@ import (
 
 	"go.uber.org/goleak"
 	"go.viam.com/rdk/logging"
-	"go.viam.com/rdk/operation"
 	"go.viam.com/test"
 )
 
@@ -29,6 +28,12 @@ type fakeURCap struct {
 	regs  map[string]int
 	conns []net.Conn
 	wg    sync.WaitGroup
+	hold  *fakeHold
+}
+
+type fakeHold struct {
+	reached chan struct{}
+	release chan struct{}
 }
 
 func newFakeURCap(t *testing.T) *fakeURCap {
@@ -67,6 +72,13 @@ func (f *fakeURCap) serve(c net.Conn) {
 			continue
 		}
 		f.mu.Lock()
+		if h := f.hold; h != nil && fields[0] == "SET" {
+			f.hold = nil
+			f.mu.Unlock()
+			close(h.reached)
+			<-h.release
+			f.mu.Lock()
+		}
 		reply := "ack"
 		if fields[0] == "SET" && len(fields) == 3 {
 			f.sets = append(f.sets, fields[1]+" "+fields[2])
@@ -91,6 +103,15 @@ func (f *fakeURCap) close() {
 	}
 	f.mu.Unlock()
 	f.wg.Wait()
+}
+
+// holdNextSet makes the server stall on the next SET it receives until release is called.
+func (f *fakeURCap) holdNextSet() (reached <-chan struct{}, release func()) {
+	h := &fakeHold{reached: make(chan struct{}), release: make(chan struct{})}
+	f.mu.Lock()
+	f.hold = h
+	f.mu.Unlock()
+	return h.reached, func() { close(h.release) }
 }
 
 func (f *fakeURCap) setReg(reg string, v int) {
@@ -130,7 +151,6 @@ func newFakeEPick(t *testing.T, cfg *Config) (*epickGripper, *fakeURCap, func())
 	g := &epickGripper{
 		conf:     cfg,
 		logger:   logging.NewTestLogger(t),
-		opMgr:    operation.NewSingleOperationManager(),
 		addr:     f.ln.Addr().String(),
 		requests: make(chan socketRequest),
 		quit:     make(chan struct{}),
@@ -470,4 +490,103 @@ func TestSimSetPercentOpenSupersedeAndStop(t *testing.T) {
 	test.That(t, errors.Is(waitResult(t, errB), context.Canceled), test.ShouldBeTrue)
 	test.That(t, moving(t, g), test.ShouldBeFalse)
 	test.That(t, isHolding(t, g), test.ShouldBeFalse)
+}
+
+func waitEntered(t *testing.T, ops *opTracker, n uint64) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for ops.seq.Load() < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for call %d to enter", n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestOlderWaiterCannotCancelNewer(t *testing.T) {
+	g, f, _ := newFakeEPick(t, &Config{})
+	f.setReg("OBJ", int(ObjDetectedMax))
+
+	reached, release := f.holdNextSet()
+	errA := make(chan error, 1)
+	go func() { errA <- g.SetPercentOpen(context.Background(), 0.5, nil) }()
+	<-reached
+
+	errB := make(chan error, 1)
+	go func() { errB <- g.SetPercentOpen(context.Background(), 0.2, nil) }()
+	waitEntered(t, &g.ops, 2)
+	errC := make(chan error, 1)
+	go func() { errC <- g.SetPercentOpen(context.Background(), 0.8, nil) }()
+	waitEntered(t, &g.ops, 3)
+	release()
+
+	test.That(t, errors.Is(waitResult(t, errA), context.Canceled), test.ShouldBeTrue)
+	test.That(t, errors.Is(waitResult(t, errB), context.Canceled), test.ShouldBeTrue)
+	test.That(t, waitResult(t, errC), test.ShouldBeNil)
+	test.That(t, f.writes(), test.ShouldResemble, append(suctionWrites(61, "90"), suctionWrites(suctionPOS(0, 0.8), "90")...))
+	test.That(t, moving(t, g), test.ShouldBeFalse)
+}
+
+func TestBurstBehindHeldCall(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	g, f, closeAll := newFakeEPick(t, &Config{})
+	f.setReg("OBJ", int(ObjDetectedMax))
+
+	reached, release := f.holdNextSet()
+	errA := make(chan error, 1)
+	go func() { errA <- g.SetPercentOpen(context.Background(), 0.5, nil) }()
+	<-reached
+
+	const n = 50
+	errs := make([]chan error, n)
+	targets := make([]float64, n)
+	for i := range n {
+		targets[i] = float64(i%9) / 10
+		errs[i] = make(chan error, 1)
+		go func(ch chan error, p float64) { ch <- g.SetPercentOpen(context.Background(), p, nil) }(errs[i], targets[i])
+		waitEntered(t, &g.ops, uint64(i+2))
+	}
+	release()
+
+	test.That(t, errors.Is(waitResult(t, errA), context.Canceled), test.ShouldBeTrue)
+	for i := range n - 1 {
+		test.That(t, errors.Is(waitResult(t, errs[i]), context.Canceled), test.ShouldBeTrue)
+	}
+	test.That(t, waitResult(t, errs[n-1]), test.ShouldBeNil)
+	test.That(t, f.writes(), test.ShouldResemble, append(suctionWrites(61, "90"), suctionWrites(suctionPOS(0, targets[n-1]), "90")...))
+	test.That(t, moving(t, g), test.ShouldBeFalse)
+	closeAll()
+}
+
+func TestSimBurstBehindHeldCall(t *testing.T) {
+	g := newTestSimGripper(t, 500*time.Millisecond)
+
+	errA := make(chan error, 1)
+	go func() { errA <- g.SetPercentOpen(context.Background(), 0.5, nil) }()
+	waitEntered(t, &g.ops, 1)
+
+	const n = 50
+	errs := make([]chan error, n)
+	var last float64
+	for i := range n {
+		last = float64(i%9) / 10
+		errs[i] = make(chan error, 1)
+		go func(ch chan error, p float64) { ch <- g.SetPercentOpen(context.Background(), p, nil) }(errs[i], last)
+		waitEntered(t, &g.ops, uint64(i+2))
+	}
+
+	test.That(t, errors.Is(waitResult(t, errA), context.Canceled), test.ShouldBeTrue)
+	for i := range n - 1 {
+		test.That(t, errors.Is(waitResult(t, errs[i]), context.Canceled), test.ShouldBeTrue)
+	}
+	select {
+	case err := <-errs[n-1]:
+		test.That(t, err, test.ShouldBeNil)
+	case <-time.After(5 * time.Second):
+		t.Fatal("last call did not return")
+	}
+	p, err := g.PercentOpen(context.Background(), nil)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, p, test.ShouldAlmostEqual, last, 0.01)
+	test.That(t, moving(t, g), test.ShouldBeFalse)
 }

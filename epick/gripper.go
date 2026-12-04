@@ -21,7 +21,6 @@ import (
 
 	"go.viam.com/rdk/components/gripper"
 	"go.viam.com/rdk/logging"
-	"go.viam.com/rdk/operation"
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
 	"go.viam.com/rdk/spatialmath"
@@ -90,7 +89,6 @@ type epickGripper struct {
 	resource.AlwaysRebuild
 	conf             *Config
 	logger           logging.Logger
-	opMgr            *operation.SingleOperationManager
 	ops              opTracker
 	addr             string             // URCap socket address, for reconnects
 	includeRealsense bool               // draw the RealSense camera and bracket
@@ -126,7 +124,6 @@ func newEPickGripper(
 		Named:            conf.ResourceName().AsNamed(),
 		conf:             cfg,
 		logger:           logger,
-		opMgr:            operation.NewSingleOperationManager(),
 		addr:             addr,
 		includeRealsense: cfg.IncludeRealsense,
 		requests:         make(chan socketRequest),
@@ -348,7 +345,7 @@ func (g *epickGripper) activate(ctx context.Context) error {
 
 // Open releases vacuum. Stays in advanced mode for the next Grab().
 func (g *epickGripper) Open(ctx context.Context, extra map[string]interface{}) error {
-	ctx, done, err := g.ops.start(ctx, g.opMgr)
+	ctx, done, err := g.ops.start(ctx)
 	if err != nil {
 		return err
 	}
@@ -365,7 +362,7 @@ func (g *epickGripper) Open(ctx context.Context, extra map[string]interface{}) e
 // Grab activates vacuum. Non-blocking by default — returns immediately after
 // turning on vacuum. Pass extra["blocking"]=true to wait for object detection.
 func (g *epickGripper) Grab(ctx context.Context, extra map[string]interface{}) (bool, error) {
-	ctx, done, err := g.ops.start(ctx, g.opMgr)
+	ctx, done, err := g.ops.start(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -488,7 +485,7 @@ func (g *epickGripper) IsHoldingSomething(ctx context.Context, extra map[string]
 // Stop cancels any operation in progress and disables vacuum regulation.
 func (g *epickGripper) Stop(ctx context.Context, extra map[string]interface{}) error {
 	g.logger.CDebugf(ctx, "stopping gripper")
-	g.ops.cancel(ctx, g.opMgr)
+	g.ops.cancel(ctx)
 	return g.Set("GTO", "0")
 }
 
@@ -525,7 +522,7 @@ func (g *epickGripper) SetPercentOpen(ctx context.Context, percentOpen float64, 
 	if err := checkPercentOpen(percentOpen); err != nil {
 		return err
 	}
-	ctx, done, err := g.ops.start(ctx, g.opMgr)
+	ctx, done, err := g.ops.start(ctx)
 	if err != nil {
 		return err
 	}
