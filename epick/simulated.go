@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"go.viam.com/rdk/components/gripper"
+	rdkgrpc "go.viam.com/rdk/grpc"
 	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/operation"
 	"go.viam.com/rdk/referenceframe"
@@ -202,6 +203,21 @@ func (g *simGripper) CurrentInputs(ctx context.Context) ([]referenceframe.Input,
 // GoToInputs moves to specified joint positions (not applicable for vacuum gripper).
 func (g *simGripper) GoToInputs(ctx context.Context, inputs ...[]referenceframe.Input) error {
 	return nil
+}
+
+// SetPercentOpen is unimplemented: a vacuum gripper has no jaw position.
+func (g *simGripper) SetPercentOpen(ctx context.Context, percentOpen float64, extra map[string]interface{}) error {
+	return rdkgrpc.UnimplementedError
+}
+
+// PercentOpen is unimplemented: a vacuum gripper has no jaw position.
+func (g *simGripper) PercentOpen(ctx context.Context, extra map[string]interface{}) (float64, error) {
+	return 0, rdkgrpc.UnimplementedError
+}
+
+// Properties reports that percent open is unsupported.
+func (g *simGripper) Properties(ctx context.Context, extra map[string]interface{}) (gripper.Properties, error) {
+	return gripper.Properties{PercentOpenSupported: false}, nil
 }
 
 // DoCommand supports adjusting the grab delay at runtime and reading status.
