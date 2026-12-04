@@ -19,7 +19,6 @@ import (
 
 	"go.viam.com/rdk/components/gripper"
 	"go.viam.com/rdk/logging"
-	"go.viam.com/rdk/operation"
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
 	"go.viam.com/rdk/spatialmath"
@@ -62,13 +61,15 @@ type simGripper struct {
 	resource.Named
 	resource.AlwaysRebuild
 	logger           logging.Logger
-	opMgr            *operation.SingleOperationManager
+	ops              opTracker
 	includeRealsense bool // draw the RealSense camera and bracket
 
 	mu        sync.Mutex
 	grabDelay time.Duration
 	// grabbedAt is when Grab() was last called; zero when released (not holding).
 	grabbedAt time.Time
+	// pos is the commanded rPR value while grabbed.
+	pos int
 }
 
 func newSimGripper(
@@ -90,7 +91,6 @@ func newSimGripper(
 	g := &simGripper{
 		Named:            conf.ResourceName().AsNamed(),
 		logger:           logger,
-		opMgr:            operation.NewSingleOperationManager(),
 		includeRealsense: cfg.IncludeRealsense,
 		grabDelay:        time.Duration(delayMs) * time.Millisecond,
 	}
@@ -102,11 +102,15 @@ func newSimGripper(
 // hold delay elapses. Non-blocking by default; pass extra["blocking"]=true to
 // wait for the delay and return the holding result.
 func (g *simGripper) Grab(ctx context.Context, extra map[string]interface{}) (bool, error) {
-	ctx, done := g.opMgr.New(ctx)
+	ctx, done, err := g.ops.start(ctx)
+	if err != nil {
+		return false, err
+	}
 	defer done()
 
 	g.mu.Lock()
 	g.grabbedAt = time.Now()
+	g.pos = int(PressureContinuous)
 	delay := g.grabDelay
 	g.mu.Unlock()
 	g.logger.CDebugf(ctx, "sim grab: holding in %v", delay)
@@ -129,7 +133,10 @@ func (g *simGripper) Grab(ctx context.Context, extra map[string]interface{}) (bo
 
 // Open simulates releasing vacuum. IsHoldingSomething() becomes false at once.
 func (g *simGripper) Open(ctx context.Context, extra map[string]interface{}) error {
-	ctx, done := g.opMgr.New(ctx)
+	ctx, done, err := g.ops.start(ctx)
+	if err != nil {
+		return err
+	}
 	defer done()
 
 	g.mu.Lock()
@@ -171,8 +178,9 @@ func (g *simGripper) IsHoldingSomething(ctx context.Context, extra map[string]in
 	return gripper.HoldingStatus{IsHoldingSomething: holding, Meta: meta}, nil
 }
 
-// Stop releases the simulated grip.
+// Stop cancels any operation in progress and releases the simulated grip.
 func (g *simGripper) Stop(ctx context.Context, extra map[string]interface{}) error {
+	g.ops.cancel(ctx)
 	g.mu.Lock()
 	g.grabbedAt = time.Time{}
 	g.mu.Unlock()
@@ -181,7 +189,7 @@ func (g *simGripper) Stop(ctx context.Context, extra map[string]interface{}) err
 
 // IsMoving returns whether an operation is in progress.
 func (g *simGripper) IsMoving(ctx context.Context) (bool, error) {
-	return g.opMgr.OpRunning(), nil
+	return g.ops.moving(), nil
 }
 
 // Geometries returns the EPick drawn as primitives, matching the real model.
@@ -202,6 +210,52 @@ func (g *simGripper) CurrentInputs(ctx context.Context) ([]referenceframe.Input,
 // GoToInputs moves to specified joint positions (not applicable for vacuum gripper).
 func (g *simGripper) GoToInputs(ctx context.Context, inputs ...[]referenceframe.Input) error {
 	return nil
+}
+
+// SetPercentOpen sets the simulated suction level with the real model's mapping. Below 1.0 it
+// engages vacuum like Grab and blocks until the hold delay has elapsed; 1.0 releases like Open.
+func (g *simGripper) SetPercentOpen(ctx context.Context, percentOpen float64, extra map[string]interface{}) error {
+	if err := checkPercentOpen(percentOpen); err != nil {
+		return err
+	}
+	ctx, done, err := g.ops.start(ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
+
+	g.mu.Lock()
+	if percentOpen == 1 {
+		g.grabbedAt = time.Time{}
+		g.mu.Unlock()
+		return nil
+	}
+	if g.grabbedAt.IsZero() {
+		g.grabbedAt = time.Now()
+	}
+	g.pos = suctionPOS(int(PressureContinuous), percentOpen)
+	remaining := time.Until(g.grabbedAt.Add(g.grabDelay))
+	g.mu.Unlock()
+
+	if remaining > 0 && !utils.SelectContextOrWait(ctx, remaining) {
+		return ctx.Err()
+	}
+	return nil
+}
+
+// PercentOpen returns the commanded suction level on the SetPercentOpen scale.
+func (g *simGripper) PercentOpen(ctx context.Context, extra map[string]interface{}) (float64, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.grabbedAt.IsZero() {
+		return 1, nil
+	}
+	return percentOpenFromPOS(int(PressureContinuous), g.pos), nil
+}
+
+// Properties reports that percent open is supported.
+func (g *simGripper) Properties(ctx context.Context, extra map[string]interface{}) (gripper.Properties, error) {
+	return gripper.Properties{PercentOpenSupported: true}, nil
 }
 
 // DoCommand supports adjusting the grab delay at runtime and reading status.

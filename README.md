@@ -182,6 +182,17 @@ Implements the standard [Viam gripper API](https://docs.viam.com/dev/reference/a
 | `IsHoldingSomething` | Checks OBJ register + actual pressure for seal detection |
 | `Stop` | Stops vacuum regulation |
 | `IsMoving` | Returns `true` if an operation is in progress |
+| `GetProperties` | Reports `percent_open_supported: true` |
+| `SetPercentOpen` | Sets the suction level (see below) |
+| `GetPercentOpen` | Returns the measured vacuum on the same scale |
+
+### SetPercentOpen and GetPercentOpen
+
+Percent open maps to suction strength. `0.0` writes exactly what `Grab` writes (full suction), `1.0` writes exactly what `Open` writes (release), and values in between request `1 - percent_open` of `Grab`'s vacuum level, linearly. `Grab`'s continuous vacuum (`POS=0`) counts as the EPick's maximum regulated vacuum (78%), and the weakest level the EPick regulates is 10% (`POS=90`), so values just below `1.0` all request 10%.
+
+`SetPercentOpen` blocks like a blocking `Grab` (or like `Open` at `1.0`). The latest command wins: a new `SetPercentOpen`, `Grab` or `Open` cancels the one in progress, which returns a cancellation error without releasing, and `Stop` cancels it and stops regulation.
+
+`GetPercentOpen` reads the measured pressure: `1.0` at ambient pressure or above, `0.0` at or beyond `Grab`'s vacuum level, linear in between. The simulated model uses the same mapping and reports back the commanded level.
 
 ### Grab behavior
 
