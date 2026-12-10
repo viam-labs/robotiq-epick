@@ -20,6 +20,7 @@ import (
 	"go.viam.com/rdk/components/gripper"
 	rdkgrpc "go.viam.com/rdk/grpc"
 	"go.viam.com/rdk/logging"
+	"go.viam.com/rdk/operation"
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
 	"go.viam.com/rdk/spatialmath"
@@ -62,7 +63,7 @@ type simGripper struct {
 	resource.Named
 	resource.AlwaysRebuild
 	logger           logging.Logger
-	ops              opTracker
+	opMgr            *operation.SingleOperationManager
 	includeRealsense bool // draw the RealSense camera and bracket
 
 	mu        sync.Mutex
@@ -90,6 +91,7 @@ func newSimGripper(
 	g := &simGripper{
 		Named:            conf.ResourceName().AsNamed(),
 		logger:           logger,
+		opMgr:            operation.NewSingleOperationManager(),
 		includeRealsense: cfg.IncludeRealsense,
 		grabDelay:        time.Duration(delayMs) * time.Millisecond,
 	}
@@ -101,10 +103,7 @@ func newSimGripper(
 // hold delay elapses. Non-blocking by default; pass extra["blocking"]=true to
 // wait for the delay and return the holding result.
 func (g *simGripper) Grab(ctx context.Context, extra map[string]interface{}) (bool, error) {
-	ctx, done, err := g.ops.start(ctx)
-	if err != nil {
-		return false, err
-	}
+	ctx, done := g.opMgr.New(ctx)
 	defer done()
 
 	g.mu.Lock()
@@ -131,10 +130,7 @@ func (g *simGripper) Grab(ctx context.Context, extra map[string]interface{}) (bo
 
 // Open simulates releasing vacuum. IsHoldingSomething() becomes false at once.
 func (g *simGripper) Open(ctx context.Context, extra map[string]interface{}) error {
-	ctx, done, err := g.ops.start(ctx)
-	if err != nil {
-		return err
-	}
+	ctx, done := g.opMgr.New(ctx)
 	defer done()
 
 	g.mu.Lock()
@@ -176,9 +172,8 @@ func (g *simGripper) IsHoldingSomething(ctx context.Context, extra map[string]in
 	return gripper.HoldingStatus{IsHoldingSomething: holding, Meta: meta}, nil
 }
 
-// Stop cancels any operation in progress and releases the simulated grip.
+// Stop releases the simulated grip.
 func (g *simGripper) Stop(ctx context.Context, extra map[string]interface{}) error {
-	g.ops.cancel(ctx)
 	g.mu.Lock()
 	g.grabbedAt = time.Time{}
 	g.mu.Unlock()
@@ -187,7 +182,7 @@ func (g *simGripper) Stop(ctx context.Context, extra map[string]interface{}) err
 
 // IsMoving returns whether an operation is in progress.
 func (g *simGripper) IsMoving(ctx context.Context) (bool, error) {
-	return g.ops.moving(), nil
+	return g.opMgr.OpRunning(), nil
 }
 
 // Geometries returns the EPick drawn as primitives, matching the real model.

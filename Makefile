@@ -20,7 +20,7 @@ build: build-go
 
 build-go:
 	mkdir -p bin
-	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) go build -tags no_cgo -o $(BIN_OUTPUT) .
+	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) go build -o $(BIN_OUTPUT) .
 
 test:
 	go test -race ./...

@@ -10,6 +10,7 @@ import (
 	commonpb "go.viam.com/api/common/v1"
 	"go.viam.com/rdk/components/gripper"
 	"go.viam.com/rdk/logging"
+	"go.viam.com/rdk/operation"
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
 	"go.viam.com/rdk/spatialmath"
@@ -92,6 +93,7 @@ func newGeometrySimGripper(t *testing.T, includeRealsense bool) *simGripper {
 	return &simGripper{
 		Named:            resource.NewName(gripper.API, "epick").AsNamed(),
 		logger:           logging.NewTestLogger(t),
+		opMgr:            operation.NewSingleOperationManager(),
 		includeRealsense: includeRealsense,
 	}
 }

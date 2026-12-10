@@ -22,6 +22,7 @@ import (
 	"go.viam.com/rdk/components/gripper"
 	rdkgrpc "go.viam.com/rdk/grpc"
 	"go.viam.com/rdk/logging"
+	"go.viam.com/rdk/operation"
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
 	"go.viam.com/rdk/spatialmath"
@@ -90,7 +91,7 @@ type epickGripper struct {
 	resource.AlwaysRebuild
 	conf             *Config
 	logger           logging.Logger
-	ops              opTracker
+	opMgr            *operation.SingleOperationManager
 	addr             string             // URCap socket address, for reconnects
 	includeRealsense bool               // draw the RealSense camera and bracket
 	requests         chan socketRequest // all socket I/O funnels through here
@@ -125,6 +126,7 @@ func newEPickGripper(
 		Named:            conf.ResourceName().AsNamed(),
 		conf:             cfg,
 		logger:           logger,
+		opMgr:            operation.NewSingleOperationManager(),
 		addr:             addr,
 		includeRealsense: cfg.IncludeRealsense,
 		requests:         make(chan socketRequest),
@@ -346,33 +348,68 @@ func (g *epickGripper) activate(ctx context.Context) error {
 
 // Open releases vacuum. Stays in advanced mode for the next Grab().
 func (g *epickGripper) Open(ctx context.Context, extra map[string]interface{}) error {
-	ctx, done, err := g.ops.start(ctx)
-	if err != nil {
-		return err
-	}
+	ctx, done := g.opMgr.New(ctx)
 	defer done()
 
 	g.logger.CDebugf(ctx, "releasing vacuum (open)")
 
-	if err := g.writeRelease(); err != nil {
-		return err
+	if err := g.Set("ACT", "1"); err != nil {
+		return fmt.Errorf("release failed: %w", err)
 	}
+	if err := g.Set("GTO", "0"); err != nil {
+		return fmt.Errorf("release failed: %w", err)
+	}
+	if err := g.Set("POS", "100"); err != nil {
+		return fmt.Errorf("release failed: %w", err)
+	}
+	if err := g.Set("GTO", "1"); err != nil {
+		return fmt.Errorf("release failed: %w", err)
+	}
+
 	return g.waitForObject(ctx, int(ObjNoObject), 5*time.Second)
 }
 
 // Grab activates vacuum. Non-blocking by default — returns immediately after
 // turning on vacuum. Pass extra["blocking"]=true to wait for object detection.
 func (g *epickGripper) Grab(ctx context.Context, extra map[string]interface{}) (bool, error) {
-	ctx, done, err := g.ops.start(ctx)
-	if err != nil {
-		return false, err
-	}
+	ctx, done := g.opMgr.New(ctx)
 	defer done()
 
 	g.logger.CDebugf(ctx, "activating vacuum (grab)")
 
-	if err := g.writeSuction(g.grabPOS()); err != nil {
-		return false, err
+	// Ensure gripper is activated (rACT=1 must be set at all times).
+	// Re-activation is needed after a URCap reset or module restart.
+	if err := g.Set("ACT", "1"); err != nil {
+		return false, fmt.Errorf("grip failed: %w", err)
+	}
+
+	// Switch to advanced mode with continuous vacuum and no timeout.
+	if err := g.Set("GTO", "0"); err != nil {
+		return false, fmt.Errorf("grip failed: %w", err)
+	}
+	if err := g.Set("MOD", "1"); err != nil {
+		return false, fmt.Errorf("grip failed: %w", err)
+	}
+
+	gripVal := "0"
+	if g.conf.Mode == "advanced" && g.conf.MaxPressurePct != 0 {
+		gripVal = strconv.Itoa(100 - g.conf.MaxPressurePct)
+	}
+	if err := g.Set("POS", gripVal); err != nil {
+		return false, fmt.Errorf("grip failed: %w", err)
+	}
+	if err := g.Set("SPE", "0"); err != nil {
+		return false, fmt.Errorf("grip failed: %w", err)
+	}
+	forVal := "90"
+	if g.conf.MinPressurePct != 0 {
+		forVal = strconv.Itoa(100 - g.conf.MinPressurePct)
+	}
+	if err := g.Set("FOR", forVal); err != nil {
+		return false, fmt.Errorf("grip failed: %w", err)
+	}
+	if err := g.Set("GTO", "1"); err != nil {
+		return false, fmt.Errorf("grip failed: %w", err)
 	}
 
 	// Non-blocking by default.
@@ -389,7 +426,11 @@ func (g *epickGripper) Grab(ctx context.Context, extra map[string]interface{}) (
 		return false, nil
 	}
 
-	_ = g.waitForGrip(ctx, g.grabTimeout())
+	timeoutMs := 5000
+	if g.conf.TimeoutMs != 0 {
+		timeoutMs = g.conf.TimeoutMs + 2000
+	}
+	_ = g.waitForGrip(ctx, time.Duration(timeoutMs)*time.Millisecond)
 
 	if !utils.SelectContextOrWait(ctx, 500*time.Millisecond) {
 		return false, ctx.Err()
@@ -400,48 +441,6 @@ func (g *epickGripper) Grab(ctx context.Context, extra map[string]interface{}) (
 		return false, err
 	}
 	return obj == 1 || obj == 2, nil
-}
-
-// grabPOS is the rPR value Grab requests.
-func (g *epickGripper) grabPOS() int {
-	if g.conf.Mode == "advanced" && g.conf.MaxPressurePct != 0 {
-		return 100 - g.conf.MaxPressurePct
-	}
-	return int(PressureContinuous)
-}
-
-func (g *epickGripper) grabTimeout() time.Duration {
-	timeoutMs := 5000
-	if g.conf.TimeoutMs != 0 {
-		timeoutMs = g.conf.TimeoutMs + 2000
-	}
-	return time.Duration(timeoutMs) * time.Millisecond
-}
-
-// writeSuction requests vacuum at rPR value pos, with the registers Grab uses.
-func (g *epickGripper) writeSuction(pos int) error {
-	forVal := "90"
-	if g.conf.MinPressurePct != 0 {
-		forVal = strconv.Itoa(100 - g.conf.MinPressurePct)
-	}
-	// ACT=1 re-activates after a URCap reset or module restart; MOD=1 is advanced mode, SPE=0 no timeout.
-	for _, reg := range [][2]string{
-		{"ACT", "1"}, {"GTO", "0"}, {"MOD", "1"}, {"POS", strconv.Itoa(pos)}, {"SPE", "0"}, {"FOR", forVal}, {"GTO", "1"},
-	} {
-		if err := g.Set(reg[0], reg[1]); err != nil {
-			return fmt.Errorf("grip failed: %w", err)
-		}
-	}
-	return nil
-}
-
-func (g *epickGripper) writeRelease() error {
-	for _, reg := range [][2]string{{"ACT", "1"}, {"GTO", "0"}, {"POS", strconv.Itoa(int(PressureRelease))}, {"GTO", "1"}} {
-		if err := g.Set(reg[0], reg[1]); err != nil {
-			return fmt.Errorf("release failed: %w", err)
-		}
-	}
-	return nil
 }
 
 // IsHoldingSomething checks vacuum seal. Also checks actual pressure for
@@ -483,16 +482,15 @@ func (g *epickGripper) IsHoldingSomething(ctx context.Context, extra map[string]
 	}, nil
 }
 
-// Stop cancels any operation in progress and disables vacuum regulation.
+// Stop disables vacuum regulation.
 func (g *epickGripper) Stop(ctx context.Context, extra map[string]interface{}) error {
 	g.logger.CDebugf(ctx, "stopping gripper")
-	g.ops.cancel(ctx)
 	return g.Set("GTO", "0")
 }
 
 // IsMoving returns whether an operation is in progress.
 func (g *epickGripper) IsMoving(ctx context.Context) (bool, error) {
-	return g.ops.moving(), nil
+	return g.opMgr.OpRunning(), nil
 }
 
 // Geometries returns the EPick drawn as primitives. Polled on every frame update,
@@ -518,15 +516,12 @@ func (g *epickGripper) GoToInputs(ctx context.Context, inputs ...[]referencefram
 
 // SetPercentOpen is not supported: the EPick's vacuum generator is either on or off, and its
 // vacuum level is only a regulation threshold that takes effect once the cups seal, not a
-// proportional output, so in open air every level below release is the same "pump on". It returns
-// grpc.UnimplementedError, which viam-server's gripper service answers by falling back to Grab
-// below 0.5 and Open at 0.5 and above.
+// proportional output. viam-server falls back to Grab below 0.5 and Open at 0.5 and above.
 func (g *epickGripper) SetPercentOpen(ctx context.Context, percentOpen float64, extra map[string]interface{}) error {
 	return rdkgrpc.UnimplementedError
 }
 
-// PercentOpen is not supported (see SetPercentOpen): the measured vacuum reads fully open whenever
-// nothing is sealed, so it says nothing about what was commanded.
+// PercentOpen is not supported (see SetPercentOpen).
 func (g *epickGripper) PercentOpen(ctx context.Context, extra map[string]interface{}) (float64, error) {
 	return 0, rdkgrpc.UnimplementedError
 }

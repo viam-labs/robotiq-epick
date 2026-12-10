@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"go.viam.com/rdk/logging"
+	"go.viam.com/rdk/operation"
 	"go.viam.com/test"
 )
 
@@ -13,6 +14,7 @@ func newTestSimGripper(t *testing.T, delay time.Duration) *simGripper {
 	t.Helper()
 	return &simGripper{
 		logger:    logging.NewTestLogger(t),
+		opMgr:     operation.NewSingleOperationManager(),
 		grabDelay: delay,
 	}
 }

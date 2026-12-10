@@ -183,14 +183,10 @@ Implements the standard [Viam gripper API](https://docs.viam.com/dev/reference/a
 | `Stop` | Stops vacuum regulation |
 | `IsMoving` | Returns `true` if an operation is in progress |
 | `GetProperties` | Reports `percent_open_supported: false` |
-| `SetPercentOpen` | Not implemented; viam-server falls back to `Grab` below 0.5 and `Open` at 0.5 and above (see below) |
+| `SetPercentOpen` | Not implemented; viam-server falls back to `Grab` below 0.5 and `Open` at 0.5 and above |
 | `GetPercentOpen` | Returns `Unimplemented` |
 
-### SetPercentOpen and GetPercentOpen
-
-The EPick does not support percent open, so `GetProperties` reports `percent_open_supported: false` and clients hide the percent open slider. Its vacuum generator is either on or off: the vacuum level is only a regulation threshold that matters once the cups have sealed, so in open air every level short of release behaves the same, and the measured vacuum reads fully open whenever nothing is sealed.
-
-`SetPercentOpen` is not implemented by the module. viam-server maps the call to `Grab` for values below `0.5` and to `Open` for `0.5` and above. `GetPercentOpen` returns `Unimplemented`. To set the holding vacuum, use `max_pressure_pct` and `min_pressure_pct` in advanced mode; the measured pressure is in the `IsHoldingSomething` meta and the `get_status` DoCommand. The simulated model behaves the same way.
+The EPick's vacuum generator is either on or off; the vacuum level is only a regulation threshold, so percent open is not supported. The simulated model behaves the same way.
 
 ### Grab behavior
 
@@ -199,8 +195,6 @@ The EPick does not support percent open, so `GetProperties` reports `percent_ope
 Pass `extra["blocking"] = true` for the old behavior (wait up to 5 seconds for object detection).
 
 Internally, `Grab()` always switches to **advanced mode** with **continuous vacuum** (`POS=0`, `SPE=0`) so the pump runs indefinitely until `Open()` is called. This works well with porous materials like cardboard.
-
-The latest command wins: a new `Grab` or `Open` cancels a blocking one in progress, which returns a cancellation error, and `Stop` cancels it and stops regulation. An older call can never cancel a newer one.
 
 ### IsHoldingSomething
 
