@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"go.viam.com/rdk/components/gripper"
+	rdkgrpc "go.viam.com/rdk/grpc"
 	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/operation"
 	"go.viam.com/rdk/referenceframe"
@@ -511,6 +512,24 @@ func (g *epickGripper) CurrentInputs(ctx context.Context) ([]referenceframe.Inpu
 // GoToInputs moves to specified joint positions (not applicable for vacuum gripper).
 func (g *epickGripper) GoToInputs(ctx context.Context, inputs ...[]referenceframe.Input) error {
 	return nil
+}
+
+// SetPercentOpen is not supported: the EPick's vacuum generator is either on or off, and its
+// vacuum level is only a regulation threshold that takes effect once the cups seal, not a
+// proportional output. viam-server falls back to Grab below 0.5 and Open at 0.5 and above.
+func (g *epickGripper) SetPercentOpen(ctx context.Context, percentOpen float64, extra map[string]interface{}) error {
+	return rdkgrpc.UnimplementedError
+}
+
+// PercentOpen is not supported (see SetPercentOpen).
+func (g *epickGripper) PercentOpen(ctx context.Context, extra map[string]interface{}) (float64, error) {
+	return 0, rdkgrpc.UnimplementedError
+}
+
+// Properties reports percent open as unsupported, so clients hide the slider and viam-server maps
+// SetPercentOpen onto Grab and Open.
+func (g *epickGripper) Properties(ctx context.Context, extra map[string]interface{}) (gripper.Properties, error) {
+	return gripper.Properties{PercentOpenSupported: false}, nil
 }
 
 // Status returns the current gripper status.
