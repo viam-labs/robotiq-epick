@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"net"
 	"strconv"
 	"strings"
@@ -15,7 +14,11 @@ import (
 	"time"
 
 	"go.uber.org/goleak"
+	pb "go.viam.com/api/component/gripper/v1"
+	"go.viam.com/rdk/components/gripper"
+	rdkgrpc "go.viam.com/rdk/grpc"
 	"go.viam.com/rdk/logging"
+	"go.viam.com/rdk/resource"
 	"go.viam.com/test"
 )
 
@@ -168,9 +171,8 @@ func newFakeEPick(t *testing.T, cfg *Config) (*epickGripper, *fakeURCap, func())
 	return g, f, closeAll
 }
 
-func suctionWrites(pos int, forVal string) []string {
-	return []string{"ACT 1", "GTO 0", "MOD 1", "POS " + strconv.Itoa(pos), "SPE 0", "FOR " + forVal, "GTO 1"}
-}
+// grabWrites is what Grab writes with the default config.
+var grabWrites = []string{"ACT 1", "GTO 0", "MOD 1", "POS 0", "SPE 0", "FOR 90", "GTO 1"}
 
 var releaseWrites = []string{"ACT 1", "GTO 0", "POS 100", "GTO 1"}
 
@@ -195,125 +197,76 @@ func waitResult(t *testing.T, ch <-chan error) error {
 	}
 }
 
-func TestSuctionPOS(t *testing.T) {
-	for _, tc := range []struct {
-		grabPOS     int
-		percentOpen float64
-		want        int
-	}{
-		{0, 0, 0},
-		{0, 0.5, 61},
-		{0, 0.2, 38},
-		{0, 1e-9, int(PressureMaxVacuum)},
-		{0, 0.87, 90},
-		{0, 0.99, int(PressureMinVacuum)},
-		{0, 1, int(PressureRelease)},
-		{40, 0, 40},
-		{40, 0.5, 70},
-		{40, 0.99, int(PressureMinVacuum)},
-		{40, 1, int(PressureRelease)},
-		{10, 0.5, 61},
-	} {
-		test.That(t, suctionPOS(tc.grabPOS, tc.percentOpen), test.ShouldEqual, tc.want)
+var blocking = map[string]interface{}{"blocking": true}
+
+func concat(parts ...[]string) []string {
+	var out []string
+	for _, p := range parts {
+		out = append(out, p...)
 	}
+	return out
 }
 
-func TestPercentOpenFromPOS(t *testing.T) {
-	test.That(t, percentOpenFromPOS(0, 100), test.ShouldEqual, 1.0)
-	test.That(t, percentOpenFromPOS(0, 120), test.ShouldEqual, 1.0)
-	test.That(t, percentOpenFromPOS(0, 61), test.ShouldAlmostEqual, 0.5)
-	test.That(t, percentOpenFromPOS(0, 22), test.ShouldEqual, 0.0)
-	test.That(t, percentOpenFromPOS(0, 0), test.ShouldEqual, 0.0)
-	test.That(t, percentOpenFromPOS(40, 70), test.ShouldAlmostEqual, 0.5)
-	test.That(t, percentOpenFromPOS(40, 30), test.ShouldEqual, 0.0)
-	for _, p := range []float64{0, 0.25, 0.5, 0.75} {
-		test.That(t, percentOpenFromPOS(0, suctionPOS(0, p)), test.ShouldAlmostEqual, p, 0.01)
-	}
-}
-
-func TestSetPercentOpenMatchesGrabAndOpen(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		cfg     *Config
-		grabPOS int
-		forVal  string
-		halfPOS int
-	}{
-		{"default", &Config{}, 0, "90", 61},
-		{"advanced", &Config{Mode: "advanced", MaxPressurePct: 60, MinPressurePct: 40}, 40, "60", 70},
+func TestPercentOpenUnsupported(t *testing.T) {
+	ctx := context.Background()
+	for name, g := range map[string]gripper.Gripper{
+		"epick":     &epickGripper{},
+		"simulated": newTestSimGripper(t, 0),
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			g, f, _ := newFakeEPick(t, tc.cfg)
-
-			_, err := g.Grab(ctx, nil)
+		t.Run(name, func(t *testing.T) {
+			props, err := g.Properties(ctx, nil)
 			test.That(t, err, test.ShouldBeNil)
-			grab := f.writes()
-			test.That(t, grab, test.ShouldResemble, suctionWrites(tc.grabPOS, tc.forVal))
+			test.That(t, props.PercentOpenSupported, test.ShouldBeFalse)
 
-			f.reset()
-			f.setReg("OBJ", int(ObjDetectedMax))
-			test.That(t, g.SetPercentOpen(ctx, 0, nil), test.ShouldBeNil)
-			test.That(t, f.writes(), test.ShouldResemble, grab)
+			err = g.SetPercentOpen(ctx, 0.5, nil)
+			test.That(t, rdkgrpc.IsUnimplementedError(err), test.ShouldBeTrue)
 
-			f.reset()
-			test.That(t, g.SetPercentOpen(ctx, 0.5, nil), test.ShouldBeNil)
-			test.That(t, f.writes(), test.ShouldResemble, suctionWrites(tc.halfPOS, tc.forVal))
-
-			f.reset()
-			f.setReg("OBJ", int(ObjNoObject))
-			test.That(t, g.Open(ctx, nil), test.ShouldBeNil)
-			open := f.writes()
-			test.That(t, open, test.ShouldResemble, releaseWrites)
-
-			f.reset()
-			test.That(t, g.SetPercentOpen(ctx, 1, nil), test.ShouldBeNil)
-			test.That(t, f.writes(), test.ShouldResemble, open)
-			test.That(t, moving(t, g), test.ShouldBeFalse)
+			_, err = g.PercentOpen(ctx, nil)
+			test.That(t, rdkgrpc.IsUnimplementedError(err), test.ShouldBeTrue)
 		})
 	}
 }
 
-func TestPercentOpenReadback(t *testing.T) {
-	ctx := context.Background()
-	g, f, _ := newFakeEPick(t, &Config{Mode: "advanced", MaxPressurePct: 60})
-	for pos, want := range map[int]float64{100: 1, 101: 1, 99: 59.0 / 60, 70: 0.5, 40: 0, 22: 0} {
-		f.setReg("POS", pos)
-		got, err := g.PercentOpen(ctx, nil)
-		test.That(t, err, test.ShouldBeNil)
-		test.That(t, got, test.ShouldAlmostEqual, want)
-	}
-}
-
-func TestSetPercentOpenRange(t *testing.T) {
+// TestServerFallsBackToGrabAndOpen drives the EPick through rdk's gripper gRPC service, the
+// same handler viam-server runs, to prove SetPercentOpen lands on Grab and Open.
+func TestServerFallsBackToGrabAndOpen(t *testing.T) {
 	ctx := context.Background()
 	g, f, _ := newFakeEPick(t, &Config{})
-	sim := newTestSimGripper(t, 0)
-	for _, p := range []float64{math.NaN(), -0.01, 1.01, math.Inf(1)} {
-		test.That(t, g.SetPercentOpen(ctx, p, nil), test.ShouldNotBeNil)
-		test.That(t, sim.SetPercentOpen(ctx, p, nil), test.ShouldNotBeNil)
-	}
-	test.That(t, f.writes(), test.ShouldBeEmpty)
+	name := gripper.Named("epick")
+	coll, err := resource.NewAPIResourceCollection(gripper.API, map[resource.Name]gripper.Gripper{name: g})
+	test.That(t, err, test.ShouldBeNil)
+	srv := gripper.NewRPCServiceServer(coll, logging.NewTestLogger(t)).(pb.GripperServiceServer)
+
+	props, err := srv.GetProperties(ctx, &pb.GetPropertiesRequest{Name: name.ShortName()})
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, props.PercentOpenSupported, test.ShouldBeFalse)
+
+	_, err = srv.SetPercentOpen(ctx, &pb.SetPercentOpenRequest{Name: name.ShortName(), PercentOpen: 0.2})
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, f.writes(), test.ShouldResemble, grabWrites)
+
+	f.reset()
+	f.setReg("OBJ", int(ObjNoObject))
+	_, err = srv.SetPercentOpen(ctx, &pb.SetPercentOpenRequest{Name: name.ShortName(), PercentOpen: 0.8})
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, f.writes(), test.ShouldResemble, releaseWrites)
+
+	_, err = srv.GetPercentOpen(ctx, &pb.GetPercentOpenRequest{Name: name.ShortName()})
+	test.That(t, rdkgrpc.IsUnimplementedError(err), test.ShouldBeTrue)
 }
 
-func TestPropertiesSupported(t *testing.T) {
-	ctx := context.Background()
-	props, err := (&epickGripper{}).Properties(ctx, nil)
-	test.That(t, err, test.ShouldBeNil)
-	test.That(t, props.PercentOpenSupported, test.ShouldBeTrue)
-	props, err = newTestSimGripper(t, 0).Properties(ctx, nil)
-	test.That(t, err, test.ShouldBeNil)
-	test.That(t, props.PercentOpenSupported, test.ShouldBeTrue)
-}
-
-func TestSetPercentOpenSupersede(t *testing.T) {
+func TestGrabSupersede(t *testing.T) {
 	g, f, _ := newFakeEPick(t, &Config{})
 
 	errA := make(chan error, 1)
-	go func() { errA <- g.SetPercentOpen(context.Background(), 0.5, nil) }()
+	go func() {
+		_, err := g.Grab(context.Background(), blocking)
+		errA <- err
+	}()
 	f.waitForWrites(t, 7)
 	test.That(t, moving(t, g), test.ShouldBeTrue)
 
+	// The handover from A to B must never show IsMoving false.
 	var sawStill atomic.Bool
 	stopPoll := make(chan struct{})
 	pollDone := make(chan struct{})
@@ -334,14 +287,17 @@ func TestSetPercentOpenSupersede(t *testing.T) {
 	ctxB, cancelB := context.WithCancel(context.Background())
 	defer cancelB()
 	errB := make(chan error, 1)
-	go func() { errB <- g.SetPercentOpen(ctxB, 0.2, nil) }()
+	go func() {
+		_, err := g.Grab(ctxB, blocking)
+		errB <- err
+	}()
 
 	test.That(t, errors.Is(waitResult(t, errA), context.Canceled), test.ShouldBeTrue)
 	f.waitForWrites(t, 14)
 	close(stopPoll)
 	<-pollDone
 	test.That(t, sawStill.Load(), test.ShouldBeFalse)
-	test.That(t, f.writes(), test.ShouldResemble, append(suctionWrites(61, "90"), suctionWrites(38, "90")...))
+	test.That(t, f.writes(), test.ShouldResemble, concat(grabWrites, grabWrites))
 
 	cancelB()
 	test.That(t, errors.Is(waitResult(t, errB), context.Canceled), test.ShouldBeTrue)
@@ -349,85 +305,114 @@ func TestSetPercentOpenSupersede(t *testing.T) {
 	test.That(t, moving(t, g), test.ShouldBeFalse)
 }
 
-func TestSetPercentOpenSupersedesGrabAndOpen(t *testing.T) {
+func TestOpenAndGrabSupersedeEachOther(t *testing.T) {
 	g, f, _ := newFakeEPick(t, &Config{})
 
 	grabErr := make(chan error, 1)
 	go func() {
-		_, err := g.Grab(context.Background(), map[string]interface{}{"blocking": true})
+		_, err := g.Grab(context.Background(), blocking)
 		grabErr <- err
 	}()
 	f.waitForWrites(t, 7)
-	setErr := make(chan error, 1)
-	go func() { setErr <- g.SetPercentOpen(context.Background(), 0.5, nil) }()
-	test.That(t, errors.Is(waitResult(t, grabErr), context.Canceled), test.ShouldBeTrue)
-	f.waitForWrites(t, 14)
 
+	// OBJ stays 0, so Open blocks waiting for "no object" until it is superseded.
 	openErr := make(chan error, 1)
 	go func() { openErr <- g.Open(context.Background(), nil) }()
-	test.That(t, errors.Is(waitResult(t, setErr), context.Canceled), test.ShouldBeTrue)
+	test.That(t, errors.Is(waitResult(t, grabErr), context.Canceled), test.ShouldBeTrue)
+	f.waitForWrites(t, 11)
+
+	grabErr2 := make(chan error, 1)
+	go func() {
+		_, err := g.Grab(context.Background(), blocking)
+		grabErr2 <- err
+	}()
+	test.That(t, errors.Is(waitResult(t, openErr), context.Canceled), test.ShouldBeTrue)
 	f.waitForWrites(t, 18)
 	test.That(t, g.Stop(context.Background(), nil), test.ShouldBeNil)
-	test.That(t, errors.Is(waitResult(t, openErr), context.Canceled), test.ShouldBeTrue)
+	test.That(t, errors.Is(waitResult(t, grabErr2), context.Canceled), test.ShouldBeTrue)
 
-	want := append(suctionWrites(0, "90"), suctionWrites(61, "90")...)
-	want = append(want, releaseWrites...)
-	test.That(t, f.writes(), test.ShouldResemble, append(want, "GTO 0"))
+	test.That(t, f.writes(), test.ShouldResemble, concat(grabWrites, releaseWrites, grabWrites, []string{"GTO 0"}))
+	test.That(t, moving(t, g), test.ShouldBeFalse)
 }
 
-func TestSetPercentOpenContextCancel(t *testing.T) {
+func TestGrabContextCancel(t *testing.T) {
 	g, f, _ := newFakeEPick(t, &Config{})
 	ctx, cancel := context.WithCancel(context.Background())
 	errA := make(chan error, 1)
-	go func() { errA <- g.SetPercentOpen(ctx, 0.5, nil) }()
+	go func() {
+		_, err := g.Grab(ctx, blocking)
+		errA <- err
+	}()
 	f.waitForWrites(t, 7)
 	cancel()
 	test.That(t, errors.Is(waitResult(t, errA), context.Canceled), test.ShouldBeTrue)
-	test.That(t, f.writes(), test.ShouldResemble, suctionWrites(61, "90"))
+	test.That(t, f.writes(), test.ShouldResemble, grabWrites)
 	test.That(t, moving(t, g), test.ShouldBeFalse)
 }
 
-func TestStopCancelsSetPercentOpen(t *testing.T) {
+func TestStopCancelsGrab(t *testing.T) {
 	g, f, _ := newFakeEPick(t, &Config{})
 	errA := make(chan error, 1)
-	go func() { errA <- g.SetPercentOpen(context.Background(), 0.5, nil) }()
+	go func() {
+		_, err := g.Grab(context.Background(), blocking)
+		errA <- err
+	}()
 	f.waitForWrites(t, 7)
 	test.That(t, g.Stop(context.Background(), nil), test.ShouldBeNil)
 	test.That(t, errors.Is(waitResult(t, errA), context.Canceled), test.ShouldBeTrue)
-	test.That(t, f.writes(), test.ShouldResemble, append(suctionWrites(61, "90"), "GTO 0"))
+	test.That(t, f.writes(), test.ShouldResemble, concat(grabWrites, []string{"GTO 0"}))
 	test.That(t, moving(t, g), test.ShouldBeFalse)
 }
 
-func TestSetPercentOpenRapid(t *testing.T) {
+// grabOrOpen calls a blocking Grab for even i and Open for odd i.
+func grabOrOpen(g gripper.Gripper, i int) error {
+	if i%2 == 0 {
+		_, err := g.Grab(context.Background(), blocking)
+		return err
+	}
+	return g.Open(context.Background(), nil)
+}
+
+func TestGrabOpenRapid(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	g, f, closeAll := newFakeEPick(t, &Config{})
 
+	// OBJ stays 0: a blocking Grab and Open both wait until superseded.
 	const n = 300
 	errs := make([]chan error, n)
-	var last float64
+	want := 0
 	for i := range n {
-		last = float64(i%10) / 10
 		errs[i] = make(chan error, 1)
-		go func(ch chan error, p float64) { ch <- g.SetPercentOpen(context.Background(), p, nil) }(errs[i], last)
-		f.waitForWrites(t, 7*(i+1))
+		go func(ch chan error, i int) { ch <- grabOrOpen(g, i) }(errs[i], i)
+		want += len(grabWrites)
+		if i%2 == 1 {
+			want += len(releaseWrites) - len(grabWrites)
+		}
+		f.waitForWrites(t, want)
 		if i > 0 {
 			test.That(t, errors.Is(waitResult(t, errs[i-1]), context.Canceled), test.ShouldBeTrue)
 		}
 	}
 	writes := f.writes()
-	test.That(t, writes[len(writes)-4], test.ShouldEqual, "POS "+strconv.Itoa(suctionPOS(0, last)))
+	test.That(t, writes[len(writes)-len(releaseWrites):], test.ShouldResemble, releaseWrites)
 	test.That(t, g.Stop(context.Background(), nil), test.ShouldBeNil)
 	test.That(t, errors.Is(waitResult(t, errs[n-1]), context.Canceled), test.ShouldBeTrue)
 	test.That(t, moving(t, g), test.ShouldBeFalse)
 
-	f.setReg("OBJ", int(ObjDetectedMax))
+	// With OBJ at "no object" Open returns at once, and a non-blocking Grab always does.
+	f.setReg("OBJ", int(ObjNoObject))
 	var wg sync.WaitGroup
 	for w := range 8 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for i := range 40 {
-				err := g.SetPercentOpen(context.Background(), float64((w+i)%10)/10, nil)
+				var err error
+				if (w+i)%2 == 0 {
+					_, err = g.Grab(context.Background(), nil)
+				} else {
+					err = g.Open(context.Background(), nil)
+				}
 				if err != nil && !errors.Is(err, context.Canceled) {
 					t.Errorf("unexpected error: %v", err)
 				}
@@ -437,59 +422,6 @@ func TestSetPercentOpenRapid(t *testing.T) {
 	wg.Wait()
 	test.That(t, moving(t, g), test.ShouldBeFalse)
 	closeAll()
-}
-
-func TestSimSetPercentOpen(t *testing.T) {
-	ctx := context.Background()
-	g := newTestSimGripper(t, 0)
-
-	readback := func() float64 {
-		p, err := g.PercentOpen(ctx, nil)
-		test.That(t, err, test.ShouldBeNil)
-		return p
-	}
-	test.That(t, readback(), test.ShouldEqual, 1.0)
-	for _, p := range []float64{0, 0.25, 0.5, 0.75} {
-		test.That(t, g.SetPercentOpen(ctx, p, nil), test.ShouldBeNil)
-		test.That(t, readback(), test.ShouldAlmostEqual, p, 0.01)
-		test.That(t, isHolding(t, g), test.ShouldBeTrue)
-	}
-	test.That(t, g.SetPercentOpen(ctx, 1, nil), test.ShouldBeNil)
-	test.That(t, readback(), test.ShouldEqual, 1.0)
-	test.That(t, isHolding(t, g), test.ShouldBeFalse)
-
-	_, err := g.Grab(ctx, nil)
-	test.That(t, err, test.ShouldBeNil)
-	test.That(t, readback(), test.ShouldEqual, 0.0)
-	test.That(t, g.Open(ctx, nil), test.ShouldBeNil)
-	test.That(t, readback(), test.ShouldEqual, 1.0)
-}
-
-func TestSimSetPercentOpenSupersedeAndStop(t *testing.T) {
-	g := newTestSimGripper(t, time.Minute)
-
-	errA := make(chan error, 1)
-	go func() { errA <- g.SetPercentOpen(context.Background(), 0.5, nil) }()
-	for !moving(t, g) {
-		time.Sleep(time.Millisecond)
-	}
-	errB := make(chan error, 1)
-	go func() { errB <- g.SetPercentOpen(context.Background(), 0.2, nil) }()
-	test.That(t, errors.Is(waitResult(t, errA), context.Canceled), test.ShouldBeTrue)
-	test.That(t, moving(t, g), test.ShouldBeTrue)
-	for {
-		p, err := g.PercentOpen(context.Background(), nil)
-		test.That(t, err, test.ShouldBeNil)
-		if math.Abs(p-0.2) < 0.01 {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
-
-	test.That(t, g.Stop(context.Background(), nil), test.ShouldBeNil)
-	test.That(t, errors.Is(waitResult(t, errB), context.Canceled), test.ShouldBeTrue)
-	test.That(t, moving(t, g), test.ShouldBeFalse)
-	test.That(t, isHolding(t, g), test.ShouldBeFalse)
 }
 
 func waitEntered(t *testing.T, ops *opTracker, n uint64) {
@@ -505,45 +437,61 @@ func waitEntered(t *testing.T, ops *opTracker, n uint64) {
 
 func TestOlderWaiterCannotCancelNewer(t *testing.T) {
 	g, f, _ := newFakeEPick(t, &Config{})
-	f.setReg("OBJ", int(ObjDetectedMax))
+	f.setReg("OBJ", int(ObjNoObject))
 
+	// A stalls mid-write; B (Open) and C (Grab) queue behind it. Only C may run after A.
 	reached, release := f.holdNextSet()
 	errA := make(chan error, 1)
-	go func() { errA <- g.SetPercentOpen(context.Background(), 0.5, nil) }()
+	go func() {
+		_, err := g.Grab(context.Background(), blocking)
+		errA <- err
+	}()
 	<-reached
 
 	errB := make(chan error, 1)
-	go func() { errB <- g.SetPercentOpen(context.Background(), 0.2, nil) }()
+	go func() { errB <- g.Open(context.Background(), nil) }()
 	waitEntered(t, &g.ops, 2)
 	errC := make(chan error, 1)
-	go func() { errC <- g.SetPercentOpen(context.Background(), 0.8, nil) }()
+	go func() {
+		_, err := g.Grab(context.Background(), nil)
+		errC <- err
+	}()
 	waitEntered(t, &g.ops, 3)
 	release()
 
 	test.That(t, errors.Is(waitResult(t, errA), context.Canceled), test.ShouldBeTrue)
 	test.That(t, errors.Is(waitResult(t, errB), context.Canceled), test.ShouldBeTrue)
 	test.That(t, waitResult(t, errC), test.ShouldBeNil)
-	test.That(t, f.writes(), test.ShouldResemble, append(suctionWrites(61, "90"), suctionWrites(suctionPOS(0, 0.8), "90")...))
+	test.That(t, f.writes(), test.ShouldResemble, concat(grabWrites, grabWrites))
 	test.That(t, moving(t, g), test.ShouldBeFalse)
 }
 
 func TestBurstBehindHeldCall(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	g, f, closeAll := newFakeEPick(t, &Config{})
-	f.setReg("OBJ", int(ObjDetectedMax))
+	f.setReg("OBJ", int(ObjNoObject))
 
 	reached, release := f.holdNextSet()
 	errA := make(chan error, 1)
-	go func() { errA <- g.SetPercentOpen(context.Background(), 0.5, nil) }()
+	go func() {
+		_, err := g.Grab(context.Background(), blocking)
+		errA <- err
+	}()
 	<-reached
 
+	// Alternate Open and Grab, ending on Open, behind the stalled Grab.
 	const n = 50
 	errs := make([]chan error, n)
-	targets := make([]float64, n)
 	for i := range n {
-		targets[i] = float64(i%9) / 10
 		errs[i] = make(chan error, 1)
-		go func(ch chan error, p float64) { ch <- g.SetPercentOpen(context.Background(), p, nil) }(errs[i], targets[i])
+		go func(ch chan error, i int) {
+			if i%2 == 0 {
+				ch <- g.Open(context.Background(), nil)
+				return
+			}
+			_, err := g.Grab(context.Background(), nil)
+			ch <- err
+		}(errs[i], n-1-i)
 		waitEntered(t, &g.ops, uint64(i+2))
 	}
 	release()
@@ -553,25 +501,54 @@ func TestBurstBehindHeldCall(t *testing.T) {
 		test.That(t, errors.Is(waitResult(t, errs[i]), context.Canceled), test.ShouldBeTrue)
 	}
 	test.That(t, waitResult(t, errs[n-1]), test.ShouldBeNil)
-	test.That(t, f.writes(), test.ShouldResemble, append(suctionWrites(61, "90"), suctionWrites(suctionPOS(0, targets[n-1]), "90")...))
+	test.That(t, f.writes(), test.ShouldResemble, concat(grabWrites, releaseWrites))
 	test.That(t, moving(t, g), test.ShouldBeFalse)
 	closeAll()
+}
+
+func TestSimGrabSupersedeAndStop(t *testing.T) {
+	g := newTestSimGripper(t, time.Minute)
+
+	errA := make(chan error, 1)
+	go func() {
+		_, err := g.Grab(context.Background(), blocking)
+		errA <- err
+	}()
+	waitEntered(t, &g.ops, 1)
+	errB := make(chan error, 1)
+	go func() {
+		_, err := g.Grab(context.Background(), blocking)
+		errB <- err
+	}()
+	test.That(t, errors.Is(waitResult(t, errA), context.Canceled), test.ShouldBeTrue)
+	test.That(t, moving(t, g), test.ShouldBeTrue)
+
+	test.That(t, g.Stop(context.Background(), nil), test.ShouldBeNil)
+	test.That(t, errors.Is(waitResult(t, errB), context.Canceled), test.ShouldBeTrue)
+	test.That(t, moving(t, g), test.ShouldBeFalse)
+	test.That(t, isHolding(t, g), test.ShouldBeFalse)
 }
 
 func TestSimBurstBehindHeldCall(t *testing.T) {
 	g := newTestSimGripper(t, 500*time.Millisecond)
 
 	errA := make(chan error, 1)
-	go func() { errA <- g.SetPercentOpen(context.Background(), 0.5, nil) }()
+	go func() {
+		_, err := g.Grab(context.Background(), blocking)
+		errA <- err
+	}()
 	waitEntered(t, &g.ops, 1)
 
+	// Blocking Grabs only: the sim does not stall A, so a queued call can start, and only a call
+	// that blocks is sure to be cancelled by the next one.
 	const n = 50
 	errs := make([]chan error, n)
-	var last float64
 	for i := range n {
-		last = float64(i%9) / 10
 		errs[i] = make(chan error, 1)
-		go func(ch chan error, p float64) { ch <- g.SetPercentOpen(context.Background(), p, nil) }(errs[i], last)
+		go func(ch chan error) {
+			_, err := g.Grab(context.Background(), blocking)
+			ch <- err
+		}(errs[i])
 		waitEntered(t, &g.ops, uint64(i+2))
 	}
 
@@ -585,8 +562,6 @@ func TestSimBurstBehindHeldCall(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("last call did not return")
 	}
-	p, err := g.PercentOpen(context.Background(), nil)
-	test.That(t, err, test.ShouldBeNil)
-	test.That(t, p, test.ShouldAlmostEqual, last, 0.01)
+	test.That(t, isHolding(t, g), test.ShouldBeTrue)
 	test.That(t, moving(t, g), test.ShouldBeFalse)
 }

@@ -2,43 +2,9 @@ package epick
 
 import (
 	"context"
-	"fmt"
-	"math"
 	"sync"
 	"sync/atomic"
 )
-
-func checkPercentOpen(percentOpen float64) error {
-	if math.IsNaN(percentOpen) || percentOpen < 0 || percentOpen > 1 {
-		return fmt.Errorf("percent open must be between 0.0 and 1.0, got %v", percentOpen)
-	}
-	return nil
-}
-
-// grabVacuum is the vacuum level, in percent, that Grab's rPR value regulates to.
-// rPR values below PressureMaxVacuum, including PressureContinuous, run at the device maximum.
-func grabVacuum(grabPOS int) int {
-	return 100 - max(grabPOS, int(PressureMaxVacuum))
-}
-
-// suctionPOS maps percentOpen onto an rPR value: grabPOS at 0, PressureRelease at 1, and
-// (1 - percentOpen) of Grab's vacuum level in between, never weaker than PressureMinVacuum.
-func suctionPOS(grabPOS int, percentOpen float64) int {
-	switch {
-	case percentOpen >= 1:
-		return int(PressureRelease)
-	case percentOpen <= 0:
-		return grabPOS
-	}
-	pos := 100 - int(math.Round((1-percentOpen)*float64(grabVacuum(grabPOS))))
-	return min(pos, max(int(PressureMinVacuum), grabPOS))
-}
-
-// percentOpenFromPOS maps a measured gPO value onto the percent open scale, clamped to [0, 1].
-func percentOpenFromPOS(grabPOS, pos int) float64 {
-	p := 1 - float64(100-pos)/float64(grabVacuum(grabPOS))
-	return math.Min(1, math.Max(0, p))
-}
 
 // opTracker runs one operation at a time, latest wins: a new operation cancels the current one and
 // waits for it to exit, and an operation that a newer one has overtaken never starts. Unlike

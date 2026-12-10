@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"go.viam.com/rdk/components/gripper"
+	rdkgrpc "go.viam.com/rdk/grpc"
 	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
@@ -68,8 +69,6 @@ type simGripper struct {
 	grabDelay time.Duration
 	// grabbedAt is when Grab() was last called; zero when released (not holding).
 	grabbedAt time.Time
-	// pos is the commanded rPR value while grabbed.
-	pos int
 }
 
 func newSimGripper(
@@ -110,7 +109,6 @@ func (g *simGripper) Grab(ctx context.Context, extra map[string]interface{}) (bo
 
 	g.mu.Lock()
 	g.grabbedAt = time.Now()
-	g.pos = int(PressureContinuous)
 	delay := g.grabDelay
 	g.mu.Unlock()
 	g.logger.CDebugf(ctx, "sim grab: holding in %v", delay)
@@ -212,50 +210,21 @@ func (g *simGripper) GoToInputs(ctx context.Context, inputs ...[]referenceframe.
 	return nil
 }
 
-// SetPercentOpen sets the simulated suction level with the real model's mapping. Below 1.0 it
-// engages vacuum like Grab and blocks until the hold delay has elapsed; 1.0 releases like Open.
+// SetPercentOpen is not supported, matching the real model (see epickGripper.SetPercentOpen):
+// viam-server falls back to Grab below 0.5 and Open at 0.5 and above.
 func (g *simGripper) SetPercentOpen(ctx context.Context, percentOpen float64, extra map[string]interface{}) error {
-	if err := checkPercentOpen(percentOpen); err != nil {
-		return err
-	}
-	ctx, done, err := g.ops.start(ctx)
-	if err != nil {
-		return err
-	}
-	defer done()
-
-	g.mu.Lock()
-	if percentOpen == 1 {
-		g.grabbedAt = time.Time{}
-		g.mu.Unlock()
-		return nil
-	}
-	if g.grabbedAt.IsZero() {
-		g.grabbedAt = time.Now()
-	}
-	g.pos = suctionPOS(int(PressureContinuous), percentOpen)
-	remaining := time.Until(g.grabbedAt.Add(g.grabDelay))
-	g.mu.Unlock()
-
-	if remaining > 0 && !utils.SelectContextOrWait(ctx, remaining) {
-		return ctx.Err()
-	}
-	return nil
+	return rdkgrpc.UnimplementedError
 }
 
-// PercentOpen returns the commanded suction level on the SetPercentOpen scale.
+// PercentOpen is not supported, matching the real model.
 func (g *simGripper) PercentOpen(ctx context.Context, extra map[string]interface{}) (float64, error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.grabbedAt.IsZero() {
-		return 1, nil
-	}
-	return percentOpenFromPOS(int(PressureContinuous), g.pos), nil
+	return 0, rdkgrpc.UnimplementedError
 }
 
-// Properties reports that percent open is supported.
+// Properties reports percent open as unsupported, so clients hide the slider and viam-server maps
+// SetPercentOpen onto Grab and Open.
 func (g *simGripper) Properties(ctx context.Context, extra map[string]interface{}) (gripper.Properties, error) {
-	return gripper.Properties{PercentOpenSupported: true}, nil
+	return gripper.Properties{PercentOpenSupported: false}, nil
 }
 
 // DoCommand supports adjusting the grab delay at runtime and reading status.

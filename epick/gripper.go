@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"go.viam.com/rdk/components/gripper"
+	rdkgrpc "go.viam.com/rdk/grpc"
 	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
@@ -515,45 +516,25 @@ func (g *epickGripper) GoToInputs(ctx context.Context, inputs ...[]referencefram
 	return nil
 }
 
-// SetPercentOpen sets the suction level: 0.0 is Grab's vacuum, 1.0 is Open's release, and values
-// in between request (1 - percentOpen) of Grab's vacuum. It blocks like a blocking Grab (or like
-// Open at 1.0) until done, cancelled, or superseded by a newer command.
+// SetPercentOpen is not supported: the EPick's vacuum generator is either on or off, and its
+// vacuum level is only a regulation threshold that takes effect once the cups seal, not a
+// proportional output, so in open air every level below release is the same "pump on". It returns
+// grpc.UnimplementedError, which viam-server's gripper service answers by falling back to Grab
+// below 0.5 and Open at 0.5 and above.
 func (g *epickGripper) SetPercentOpen(ctx context.Context, percentOpen float64, extra map[string]interface{}) error {
-	if err := checkPercentOpen(percentOpen); err != nil {
-		return err
-	}
-	ctx, done, err := g.ops.start(ctx)
-	if err != nil {
-		return err
-	}
-	defer done()
-
-	if percentOpen == 1 {
-		if err := g.writeRelease(); err != nil {
-			return err
-		}
-		return g.waitForObject(ctx, int(ObjNoObject), 5*time.Second)
-	}
-	if err := g.writeSuction(suctionPOS(g.grabPOS(), percentOpen)); err != nil {
-		return err
-	}
-	_ = g.waitForGrip(ctx, g.grabTimeout())
-	return ctx.Err()
+	return rdkgrpc.UnimplementedError
 }
 
-// PercentOpen returns the measured vacuum on the SetPercentOpen scale: 1.0 at or above ambient
-// pressure, 0.0 at or beyond Grab's vacuum level.
+// PercentOpen is not supported (see SetPercentOpen): the measured vacuum reads fully open whenever
+// nothing is sealed, so it says nothing about what was commanded.
 func (g *epickGripper) PercentOpen(ctx context.Context, extra map[string]interface{}) (float64, error) {
-	pos, err := g.getInt("POS")
-	if err != nil {
-		return 0, err
-	}
-	return percentOpenFromPOS(g.grabPOS(), pos), nil
+	return 0, rdkgrpc.UnimplementedError
 }
 
-// Properties reports that percent open is supported.
+// Properties reports percent open as unsupported, so clients hide the slider and viam-server maps
+// SetPercentOpen onto Grab and Open.
 func (g *epickGripper) Properties(ctx context.Context, extra map[string]interface{}) (gripper.Properties, error) {
-	return gripper.Properties{PercentOpenSupported: true}, nil
+	return gripper.Properties{PercentOpenSupported: false}, nil
 }
 
 // Status returns the current gripper status.
