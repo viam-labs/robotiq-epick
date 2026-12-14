@@ -7,7 +7,7 @@ require (
 	go.viam.com/api v0.1.611
 	go.viam.com/rdk v1.19.0
 	go.viam.com/test v1.2.5
-	go.viam.com/utils v0.17.0
+	go.viam.com/utils v0.17.1
 )
 
 require (
