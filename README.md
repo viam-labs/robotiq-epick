@@ -182,6 +182,11 @@ Implements the standard [Viam gripper API](https://docs.viam.com/dev/reference/a
 | `IsHoldingSomething` | Checks OBJ register + actual pressure for seal detection |
 | `Stop` | Stops vacuum regulation |
 | `IsMoving` | Returns `true` if an operation is in progress |
+| `GetProperties` | Reports `percent_open_supported: false` |
+| `SetPercentOpen` | Not implemented; viam-server falls back to `Grab` below 0.5 and `Open` at 0.5 and above |
+| `GetPercentOpen` | Returns `Unimplemented` |
+
+The EPick's vacuum generator is either on or off; the vacuum level is only a regulation threshold, so percent open is not supported. The simulated model behaves the same way.
 
 ### Grab behavior
 
