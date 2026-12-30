@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"go.viam.com/rdk/components/gripper"
+	rdkgrpc "go.viam.com/rdk/grpc"
 	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/operation"
 	"go.viam.com/rdk/referenceframe"
@@ -177,6 +178,21 @@ func (g *simGripper) Stop(ctx context.Context, extra map[string]interface{}) err
 	g.grabbedAt = time.Time{}
 	g.mu.Unlock()
 	return nil
+}
+
+// SetPercentOpen is not supported by the vacuum gripper.
+func (g *simGripper) SetPercentOpen(ctx context.Context, percentOpen float64, extra map[string]interface{}) error {
+	return rdkgrpc.UnimplementedError
+}
+
+// PercentOpen is not supported by the vacuum gripper.
+func (g *simGripper) PercentOpen(ctx context.Context, extra map[string]interface{}) (float64, error) {
+	return 0, rdkgrpc.UnimplementedError
+}
+
+// Properties reports that percent-open control is unsupported.
+func (g *simGripper) Properties(ctx context.Context, extra map[string]interface{}) (gripper.Properties, error) {
+	return gripper.Properties{PercentOpenSupported: false}, nil
 }
 
 // IsMoving returns whether an operation is in progress.
